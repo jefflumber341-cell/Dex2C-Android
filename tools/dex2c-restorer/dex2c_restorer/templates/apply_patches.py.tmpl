@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Apply dex2c-restorer smali patches to a baksmali'd APK tree.
+
+Usage:
+    python3 apply_patches.py <smali_root> <smali_patches.json>
+
+Where <smali_root> is the directory containing 'smali', 'smali_classes2', etc.
+(the output of `apktool d` or baksmali).
+
+Each patch in smali_patches.json has the form:
+
+    {
+      "class_descriptor": "Lcom/example/Foo;",
+      "method_name": "doStuff",
+      "method_proto": "(Ljava/lang/String;)I",
+      "native_symbol": "Java_com_example_Foo_doStuff",
+      "library": "lib/arm64-v8a/libnc.so"
+    }
+
+The script:
+  1. Resolves the .smali file for the class across all smali roots.
+  2. Locates the matching `.method ... native ...` line.
+  3. Removes the `native` modifier, inserts a `.locals 1` body that throws
+     UnsupportedOperationException with a descriptive message, and closes
+     with `.end method`.
+
+The patched class will *compile* with smali but the method, when called,
+will throw at runtime. This is the correct shape for static analysis: jadx
+and JEB will now show the full class with a clearly-marked stub for each
+native method, naming the original symbol so a reverse engineer can pick up
+the trail in the .so.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+
+def _find_smali_roots(root: Path) -> list:
+    out = []
+    for entry in sorted(root.iterdir()):
+        if entry.is_dir() and (entry.name == "smali" or entry.name.startswith("smali_")):
+            out.append(entry)
+    return out
+
+
+def _smali_path_for(class_descriptor: str, smali_roots: list):
+    if not (class_descriptor.startswith("L") and class_descriptor.endswith(";")):
+        return None
+    rel = class_descriptor[1:-1] + ".smali"
+    for root in smali_roots:
+        p = root / rel
+        if p.exists():
+            return p
+    return None
+
+
+_METHOD_RE = re.compile(r"^(\.method\s+[^\n]*?)(\bnative\b\s*)([^\n]*)$")
+
+
+def _patch_class(path: Path, patches_for_class: list) -> int:
+    """Apply all patches that target this class. Returns count applied."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    out_lines = []
+    applied = 0
+    target = {(p["method_name"], p["method_proto"]): p for p in patches_for_class}
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _METHOD_RE.match(line)
+        if m:
+            head, _native, tail = m.group(1), m.group(2), m.group(3)
+            # tail = "name(proto)return" possibly preceded by other modifiers
+            sig_match = re.match(r"\s*([A-Za-z_$<][\w$<>]*)(\([^)]*\))(.+?)\s*$", tail)
+            if sig_match:
+                method_name = sig_match.group(1)
+                proto = sig_match.group(2) + sig_match.group(3)
+                key = (method_name, proto)
+                if key in target:
+                    patch = target[key]
+                    # Build the replacement body.
+                    new_head = head.rstrip() + " " + tail.lstrip()
+                    # Drop the standalone `native` token.
+                    new_head = re.sub(r"\bnative\s+", "", new_head)
+                    msg = "dex2c-restorer stub for native symbol {}".format(patch["native_symbol"])
+                    body = [
+                        new_head,
+                        "    .locals 2",
+                        "    new-instance v0, Ljava/lang/UnsupportedOperationException;",
+                        f"    const-string v1, \"{msg}\"",
+                        "    invoke-direct {v0, v1}, Ljava/lang/UnsupportedOperationException;-><init>(Ljava/lang/String;)V",
+                        "    throw v0",
+                        ".end method",
+                    ]
+                    out_lines.extend(body)
+                    applied += 1
+                    # Skip until the original .end method.
+                    j = i + 1
+                    while j < len(lines) and lines[j].strip() != ".end method":
+                        j += 1
+                    i = j + 1
+                    continue
+        out_lines.append(line)
+        i += 1
+    if applied:
+        path.write_text("\n".join(out_lines) + ("\n" if text.endswith("\n") else ""), encoding="utf-8")
+    return applied
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        print(__doc__)
+        return 2
+    smali_root = Path(sys.argv[1]).resolve()
+    patches_path = Path(sys.argv[2]).resolve()
+    if not smali_root.is_dir():
+        print(f"error: {smali_root} is not a directory", file=sys.stderr)
+        return 2
+    if not patches_path.is_file():
+        print(f"error: {patches_path} not found", file=sys.stderr)
+        return 2
+
+    patches = json.loads(patches_path.read_text(encoding="utf-8"))
+    if not isinstance(patches, list):
+        print("error: patches file must be a JSON list", file=sys.stderr)
+        return 2
+
+    smali_roots = _find_smali_roots(smali_root)
+    if not smali_roots:
+        print(f"error: no smali/ directories under {smali_root}", file=sys.stderr)
+        return 2
+
+    by_class = {}
+    for p in patches:
+        by_class.setdefault(p["class_descriptor"], []).append(p)
+
+    total_applied = 0
+    total_target = sum(len(v) for v in by_class.values())
+    skipped_classes = []
+    for cd, ps in by_class.items():
+        path = _smali_path_for(cd, smali_roots)
+        if path is None:
+            skipped_classes.append(cd)
+            continue
+        applied = _patch_class(path, ps)
+        total_applied += applied
+
+    print(f"applied {total_applied}/{total_target} patches")
+    if skipped_classes:
+        print(f"skipped {len(skipped_classes)} classes (smali file not found):")
+        for cd in skipped_classes[:20]:
+            print(f"  - {cd}")
+        if len(skipped_classes) > 20:
+            print(f"  ... and {len(skipped_classes) - 20} more")
+    return 0 if total_applied else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

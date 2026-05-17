@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# End-to-end restoration helper produced by dex2c-restorer.
+#
+# Prerequisites on PATH:
+#   - apktool   (for unpacking and re-packing)
+#   - python3   (>=3.9)
+#   - apksigner (Android SDK build-tools, optional but recommended)
+#   - keytool   (JDK, optional, used only if no signing key is provided)
+#
+# Usage:
+#   ./apply_restoration.sh <input.apk> [<output.apk>]
+#
+# Defaults:
+#   <output.apk> = <input>-restored.apk
+
+set -euo pipefail
+
+INPUT="${1:-}"
+OUTPUT="${2:-}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+if [[ -z "${INPUT}" ]]; then
+    echo "usage: $0 <input.apk> [<output.apk>]" >&2
+    exit 2
+fi
+
+if [[ -z "${OUTPUT}" ]]; then
+    base="$(basename "${INPUT}" .apk)"
+    OUTPUT="${base}-restored.apk"
+fi
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "${WORK}"' EXIT
+
+echo "[1/4] Unpacking ${INPUT}"
+apktool d -f -o "${WORK}/unpacked" "${INPUT}"
+
+echo "[2/4] Applying smali patches"
+python3 "${HERE}/apply_patches.py" "${WORK}/unpacked" "${HERE}/smali_patches.json"
+
+echo "[3/4] Repacking"
+apktool b -o "${WORK}/unsigned.apk" "${WORK}/unpacked"
+
+echo "[4/4] Signing"
+KEYSTORE="${KEYSTORE:-${HOME}/.android/debug.keystore}"
+KEY_ALIAS="${KEY_ALIAS:-androiddebugkey}"
+KEY_PASS="${KEY_PASS:-android}"
+STORE_PASS="${STORE_PASS:-android}"
+
+if [[ ! -f "${KEYSTORE}" ]]; then
+    echo "  no keystore at ${KEYSTORE}, generating a debug one"
+    mkdir -p "$(dirname "${KEYSTORE}")"
+    keytool -genkeypair -v -keystore "${KEYSTORE}" -alias "${KEY_ALIAS}" \
+        -keyalg RSA -keysize 2048 -validity 10000 \
+        -storepass "${STORE_PASS}" -keypass "${KEY_PASS}" \
+        -dname "CN=Dex2C-Restorer Debug, OU=Tools, O=Local, L=NA, ST=NA, C=NA"
+fi
+
+if command -v apksigner >/dev/null 2>&1; then
+    apksigner sign --ks "${KEYSTORE}" --ks-key-alias "${KEY_ALIAS}" \
+        --ks-pass "pass:${STORE_PASS}" --key-pass "pass:${KEY_PASS}" \
+        --out "${OUTPUT}" "${WORK}/unsigned.apk"
+else
+    echo "  apksigner not found; producing unsigned APK at ${OUTPUT}" >&2
+    cp "${WORK}/unsigned.apk" "${OUTPUT}"
+fi
+
+echo "done: ${OUTPUT}"
